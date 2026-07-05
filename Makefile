@@ -12,7 +12,7 @@ LOCALSTACK_PORT := 4566
 integration-test:
 	docker run -d --rm --name $(LOCALSTACK_CONTAINER) \
 		-p $(LOCALSTACK_PORT):4566 \
-		-e SERVICES=logs,stepfunctions,sts \
+		-e SERVICES=logs,stepfunctions,sts,cloudformation,iam \
 		$(LOCALSTACK_IMAGE)
 	@echo "waiting for LocalStack to become healthy..."
 	@for i in $$(seq 1 30); do \
