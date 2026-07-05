@@ -46,7 +46,15 @@ resolog ls sfn-execution <ステートマシンARN>        # 実行を一覧し�
 resolog ls batch-job <キュー>
 resolog ls ecs-task <クラスタ>
 resolog ls log-group /aws/lambda/
+
+resolog pick --backend poll --sort sfn-execution <ステートマシンARN>   # 一覧から選んでそのまま tail
 ```
+
+`pick` は `ls` と同じ一覧から対話的に1つ選んで、そのまま tail します。
+
+fzf が入っていれば fzf で、なければ番号プロンプトで選びます。
+
+フラグを先に、そのあとに `<スキーム> [フィルタ]` を書きます。
 
 参照は生のリソース ARN、`<スキーム>:<残り>`、またはロググループ名そのままです。
 

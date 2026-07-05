@@ -46,7 +46,13 @@ resolog ls sfn-execution <state-machine-arn>        # list executions, pick one
 resolog ls batch-job <queue>
 resolog ls ecs-task <cluster>
 resolog ls log-group /aws/lambda/
+
+resolog pick --backend poll --sort sfn-execution <state-machine-arn>   # list, choose, tail in one step
 ```
+
+`pick` shows the same listing as `ls`, lets you choose one entry interactively
+(through `fzf` when it is installed, else a numbered prompt), and tails it —
+tail flags come first, then `<scheme> [filter]`.
 
 References are a raw resource ARN, `<scheme>:<rest>`, or a bare log group name.
 A raw ARN dispatches by its service, so you can paste one as-is. Schemes:
