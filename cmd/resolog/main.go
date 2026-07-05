@@ -75,80 +75,111 @@ func run(argv []string) error {
 		return nil
 	case len(argv) > 0 && argv[0] == "ls":
 		return runLs(argv[1:])
+	case len(argv) > 0 && argv[0] == "pick":
+		return runPick(argv[1:])
 	default:
 		return runTail(argv)
 	}
 }
 
-func runTail(argv []string) error {
-	fs := flag.NewFlagSet("resolog", flag.ContinueOnError)
-	backendName := fs.String("backend", "live", "backend: live|poll")
-	follow := fs.Bool("f", false, "keep polling for new events (poll backend)")
-	since := fs.String("since", "", "only fetch events at/after this time (poll backend): a duration ago (10m, 1h30m), or an absolute time (2026-07-05T14:03:00+09:00, \"2026-07-05 14:03:00\", 15:04:05)")
-	until := fs.String("until", "", "only fetch events at/before this time; pair with --since for a window (poll backend). Same forms as --since")
-	noColor := fs.Bool("no-color", false, "disable colored output")
-	showTime := fs.Bool("t", false, "show timestamps")
-	sortByTime := fs.Bool("sort", false, "buffer and print in time order across streams (needs --backend poll, no -f)")
-	sortMax := fs.Int("sort-max", 1_000_000, "max events --sort buffers before erroring (0 = unlimited)")
-	filterPattern := fs.String("filter", "", "CloudWatch Logs filter pattern, applied server-side (both backends)")
-	grep := fs.String("grep", "", "client-side regexp; only events whose message matches are shown")
-	output := fs.String("output", "text", "output format: text|json. json writes one object per line ({\"time\",\"group\",\"stream\",\"label\",\"message\"}); -t and --no-color are ignored")
-	fields := fs.String("fields", "", "comma-separated JSON fields (dot paths like log.level) to show instead of the full message (text output only)")
+// tailFlags bundles the tail FlagSet and its parsed values so `resolog <ref>`
+// and `resolog pick` share one flag definition and one tail path.
+type tailFlags struct {
+	fs            *flag.FlagSet
+	backendName   *string
+	follow        *bool
+	since         *string
+	until         *string
+	noColor       *bool
+	showTime      *bool
+	sortByTime    *bool
+	sortMax       *int
+	filterPattern *string
+	grep          *string
+	output        *string
+	fields        *string
+}
+
+// newTailFlags builds the tail FlagSet under the given command name.
+func newTailFlags(name string) *tailFlags {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	f := &tailFlags{fs: fs}
+	f.backendName = fs.String("backend", "live", "backend: live|poll")
+	f.follow = fs.Bool("f", false, "keep polling for new events (poll backend)")
+	f.since = fs.String("since", "", "only fetch events at/after this time (poll backend): a duration ago (10m, 1h30m), or an absolute time (2026-07-05T14:03:00+09:00, \"2026-07-05 14:03:00\", 15:04:05)")
+	f.until = fs.String("until", "", "only fetch events at/before this time; pair with --since for a window (poll backend). Same forms as --since")
+	f.noColor = fs.Bool("no-color", false, "disable colored output")
+	f.showTime = fs.Bool("t", false, "show timestamps")
+	f.sortByTime = fs.Bool("sort", false, "buffer and print in time order across streams (needs --backend poll, no -f)")
+	f.sortMax = fs.Int("sort-max", 1_000_000, "max events --sort buffers before erroring (0 = unlimited)")
+	f.filterPattern = fs.String("filter", "", "CloudWatch Logs filter pattern, applied server-side (both backends)")
+	f.grep = fs.String("grep", "", "client-side regexp; only events whose message matches are shown")
+	f.output = fs.String("output", "text", "output format: text|json. json writes one object per line ({\"time\",\"group\",\"stream\",\"label\",\"message\"}); -t and --no-color are ignored")
+	f.fields = fs.String("fields", "", "comma-separated JSON fields (dot paths like log.level) to show instead of the full message (text output only)")
 	fs.Usage = usage(fs)
-	if err := fs.Parse(argv); err != nil {
+	return f
+}
+
+func runTail(argv []string) error {
+	f := newTailFlags("resolog")
+	if err := f.fs.Parse(argv); err != nil {
 		return err
 	}
-	if fs.NArg() != 1 {
-		fs.Usage()
+	if f.fs.NArg() != 1 {
+		f.fs.Usage()
 		return errors.New("expected exactly one <ref> argument")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	cfg := loadConfig(ctx)
+	return tailRef(ctx, f, cfg, buildResolvers(cfg), f.fs.Arg(0))
+}
+
+// tailRef resolves arg and tails it under the parsed flags — the shared back
+// half of `resolog <ref>` and `resolog pick`.
+func tailRef(ctx context.Context, f *tailFlags, cfg *aws.Config, resolvers map[string]resolog.Resolver, arg string) error {
 	now := time.Now()
-	sinceTime, err := parseTimeRef(*since, now)
+	sinceTime, err := parseTimeRef(*f.since, now)
 	if err != nil {
 		return fmt.Errorf("--since: %w", err)
 	}
-	untilTime, err := parseTimeRef(*until, now)
+	untilTime, err := parseTimeRef(*f.until, now)
 	if err != nil {
 		return fmt.Errorf("--until: %w", err)
 	}
 
 	var grepRe *regexp.Regexp
-	if *grep != "" {
-		grepRe, err = regexp.Compile(*grep)
+	if *f.grep != "" {
+		grepRe, err = regexp.Compile(*f.grep)
 		if err != nil {
 			return fmt.Errorf("--grep: %w", err)
 		}
 	}
 
-	if *output != "text" && *output != "json" {
-		return fmt.Errorf("unknown --output %q (want text or json)", *output)
+	if *f.output != "text" && *f.output != "json" {
+		return fmt.Errorf("unknown --output %q (want text or json)", *f.output)
 	}
 	var fieldMap func(resolog.Event) resolog.Event
-	if *fields != "" {
-		if *output == "json" {
+	if *f.fields != "" {
+		if *f.output == "json" {
 			return errors.New("--fields applies to text output only; --output json already emits the full message (pick fields downstream with jq)")
 		}
-		paths, err := parseFieldPaths(*fields)
+		paths, err := parseFieldPaths(*f.fields)
 		if err != nil {
 			return fmt.Errorf("--fields: %w", err)
 		}
 		fieldMap = fieldMapper(paths)
 	}
 
-	cfg := loadConfig(ctx)
-	resolvers := buildResolvers(cfg)
-
-	scheme, ref := splitRef(fs.Arg(0), resolvers)
+	scheme, ref := splitRef(arg, resolvers)
 	resolver, ok := resolvers[scheme]
 	if !ok {
 		return fmt.Errorf("scheme %q is unavailable (AWS config may have failed to load)", scheme)
 	}
 
-	backend, err := buildBackend(ctx, *backendName, cfg, poll.Options{Follow: *follow, Since: sinceTime, Until: untilTime, FilterPattern: *filterPattern})
+	backend, err := buildBackend(ctx, *f.backendName, cfg, poll.Options{Follow: *f.follow, Since: sinceTime, Until: untilTime, FilterPattern: *f.filterPattern})
 	if err != nil {
 		return err
 	}
@@ -165,20 +196,20 @@ func runTail(argv []string) error {
 	// raw JSON blob); --grep precedes --sort so dropped events never take up
 	// space in the sort buffer.
 	var sink resolog.Sink
-	if *output == "json" {
+	if *f.output == "json" {
 		// JSON mode has no gutter or colors, so -t/--no-color are ignored (the
 		// timestamp is always in the "time" field).
 		sink = resolog.JSONSink{W: os.Stdout}
 	} else {
-		renderer := resolog.NewRenderer(os.Stdout, !*noColor, *showTime)
+		renderer := resolog.NewRenderer(os.Stdout, !*f.noColor, *f.showTime)
 		renderer.MaxGutter = gutterCap()
 		sink = renderer
 	}
-	if *sortByTime {
-		if *backendName != "poll" || *follow {
+	if *f.sortByTime {
+		if *f.backendName != "poll" || *f.follow {
 			return errors.New("--sort requires --backend poll without -f (it buffers a finished resource, then prints in time order)")
 		}
-		sink = resolog.SortingSink{Inner: sink, Limit: *sortMax}
+		sink = resolog.SortingSink{Inner: sink, Limit: *f.sortMax}
 	}
 	if grepRe != nil {
 		sink = resolog.FilterSink{Inner: sink, Keep: func(ev resolog.Event) bool { return grepRe.MatchString(ev.Message) }}
@@ -347,9 +378,10 @@ func gutterCap() int {
 }
 
 // runLs lists the refs a resolver can enumerate: `resolog ls <scheme> [filter]`.
+// `resolog pick` is the interactive follow-up: same listing, then choose & tail.
 func runLs(argv []string) error {
 	if len(argv) < 1 {
-		return errors.New("usage: resolog ls <scheme> [filter]")
+		return errors.New("usage: resolog ls <scheme> [filter]  (resolog pick chooses & tails in one step)")
 	}
 	scheme := argv[0]
 	filter := ""
@@ -382,17 +414,23 @@ func runLs(argv []string) error {
 	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(w, "STATUS\tSTARTED\tREF")
 	for _, r := range refs {
-		started := ""
-		if !r.StartedAt.IsZero() {
-			started = r.StartedAt.Format(time.RFC3339)
-		}
-		label := r.Ref
-		if r.Label != "" && r.Label != r.Ref {
-			label = r.Label + "  (" + r.Ref + ")"
-		}
-		fmt.Fprintf(w, "%s\t%s\t%s\n", dash(r.Status), dash(started), label)
+		status, started, label := refColumns(r)
+		fmt.Fprintf(w, "%s\t%s\t%s\n", status, started, label)
 	}
 	return w.Flush()
+}
+
+// refColumns renders one ResourceRef into the STATUS/STARTED/REF columns that
+// both ls and pick print.
+func refColumns(r resolog.ResourceRef) (status, started, label string) {
+	if !r.StartedAt.IsZero() {
+		started = r.StartedAt.Format(time.RFC3339)
+	}
+	label = r.Ref
+	if r.Label != "" && r.Label != r.Ref {
+		label = r.Label + "  (" + r.Ref + ")"
+	}
+	return dash(r.Status), dash(started), label
 }
 
 func usage(fs *flag.FlagSet) func() {
@@ -401,6 +439,7 @@ func usage(fs *flag.FlagSet) func() {
 
 usage: resolog [flags] <ref>
        resolog ls <scheme> [filter]
+       resolog pick [flags] <scheme> [filter]
        resolog version
 
   <ref> is a raw resource ARN, "<scheme>:<rest>", or a bare log group name.
@@ -420,6 +459,10 @@ usage: resolog [flags] <ref>
               batch-job=<queue>        batch-queue=<prefix (empty = all)>
               lambda=<name-prefix>     ecs-task=<cluster>
               ecs-service=<cluster>    codebuild=<project>
+
+  pick lists like ls, lets you choose one entry (fzf when installed and
+  interactive, else a numbered prompt on stderr), then tails it with the same
+  flags as a plain tail. Flags come first: resolog pick [flags] <scheme> [filter]
 
   --since/--until accept a duration ago ("10m", "1h30m") or an absolute time:
   RFC3339 ("2026-07-05T14:03:00+09:00"), "2026-07-05 14:03:00" (seconds
