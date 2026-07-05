@@ -118,7 +118,8 @@ resolog.Tail(ctx, res, livetail.New(logsClient), sink)
 ## Integration tests
 
 Unit tests use fakes; `integration/` (build tag `integration`) exercises the
-loggroup + poll backend and the sfn resolver against a real-ish AWS API via
+loggroup + poll backend, the sfn resolver, the sfn-state-machine resolver, and
+the cfn-stack resolver against a real-ish AWS API via
 [LocalStack](https://github.com/localstack/localstack) (community edition).
 Run them with:
 
@@ -127,7 +128,9 @@ make integration-test   # spins up LocalStack in Docker, runs the tests, tears d
 ```
 
 They're skipped by plain `go test ./...` and require Docker; see
-`integration/*_test.go` for what's covered.
+`integration/*_test.go` for what's covered, and
+`integration/unsupported_test.go` for the resolvers LocalStack community can't
+back (Batch, ECS, CodeBuild are Pro-only there).
 
 ## Status
 

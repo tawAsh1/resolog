@@ -2,8 +2,14 @@
 
 // Package integration exercises resolog's resolvers and the poll backend
 // against a real-ish AWS API surface provided by LocalStack (community
-// edition). It is built only with -tags integration so `go test ./...` never
+// edition): loggroup, sfn, sfnmachine (composed with the real sfn resolver as
+// its execution delegate, mirroring cmd/resolog/main.go's wiring), and
+// cfnstack. It is built only with -tags integration so `go test ./...` never
 // touches the network.
+//
+// batchqueue, ecsservice, and codebuild are not covered here: LocalStack
+// community edition does not implement Batch, ECS, or CodeBuild at all (see
+// unsupported_test.go for what probing the running LocalStack showed).
 //
 // Run it via `make integration-test` (spins up LocalStack, waits for its
 // health check, runs these tests, tears it down) — see the README's
