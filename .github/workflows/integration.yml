@@ -26,7 +26,7 @@ jobs:
         ports:
           - 4566:4566
         env:
-          SERVICES: logs,stepfunctions,sts
+          SERVICES: logs,stepfunctions,sts,cloudformation,iam
         options: >-
           --health-cmd "curl -fs http://localhost:4566/_localstack/health"
           --health-interval 5s
