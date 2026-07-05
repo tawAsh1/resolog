@@ -23,6 +23,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	awsbatch "github.com/aws/aws-sdk-go-v2/service/batch"
+	awscfn "github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	cwl "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
 	awscb "github.com/aws/aws-sdk-go-v2/service/codebuild"
 	awsecs "github.com/aws/aws-sdk-go-v2/service/ecs"
@@ -36,6 +37,7 @@ import (
 	"github.com/tawAsh1/resolog/backend/poll"
 	"github.com/tawAsh1/resolog/resolver/batch"
 	"github.com/tawAsh1/resolog/resolver/batchqueue"
+	"github.com/tawAsh1/resolog/resolver/cfnstack"
 	"github.com/tawAsh1/resolog/resolver/codebuild"
 	"github.com/tawAsh1/resolog/resolver/ecs"
 	"github.com/tawAsh1/resolog/resolver/ecsservice"
@@ -414,12 +416,14 @@ usage: resolog [flags] <ref>
     ecs-task:<arn|cluster/id>    tail an ECS task (one stream per container)
     ecs-service:<cluster/svc>    tail an ECS service's tasks
     codebuild:<buildId|project>  tail a CodeBuild build or its latest run
+    cfn-stack:<name|arn>         tail everything a CloudFormation stack logs
 
   ls filters: log-group=<prefix>       sfn-execution=<state-machine-arn>
               sfn-state-machine=<prefix (empty = all)>
               batch-job=<queue>        batch-queue=<prefix (empty = all)>
               lambda=<name-prefix>     ecs-task=<cluster>
               ecs-service=<cluster>    codebuild=<project>
+              cfn-stack=<prefix (empty = all)>
 
   --since/--until accept a duration ago ("10m", "1h30m") or an absolute time:
   RFC3339 ("2026-07-05T14:03:00+09:00"), "2026-07-05 14:03:00" (seconds
@@ -458,6 +462,7 @@ func buildResolvers(cfg *aws.Config) map[string]resolog.Resolver {
 	sfnResolver := sfn.New(awssfn.NewFromConfig(*cfg),
 		sfn.WithBatchResolver(batchResolver),
 		sfn.WithECSResolver(ecsResolver))
+	ecsServiceResolver := ecsservice.New(awsecs.NewFromConfig(*cfg), ecsservice.WithECSResolver(ecsResolver))
 	return map[string]resolog.Resolver{
 		loggroup.Scheme: loggroup.New(loggroup.WithClient(cwl.NewFromConfig(*cfg))),
 		batch.Scheme:    batchResolver,
@@ -469,8 +474,11 @@ func buildResolvers(cfg *aws.Config) map[string]resolog.Resolver {
 		// delegate's Resolution through unchanged.
 		sfnmachine.Scheme: sfnmachine.New(awssfn.NewFromConfig(*cfg), sfnmachine.WithExecutionResolver(sfnResolver)),
 		batchqueue.Scheme: batchqueue.New(awsbatch.NewFromConfig(*cfg), batchqueue.WithBatchResolver(batchResolver)),
-		ecsservice.Scheme: ecsservice.New(awsecs.NewFromConfig(*cfg), ecsservice.WithECSResolver(ecsResolver)),
+		ecsservice.Scheme: ecsServiceResolver,
 		codebuild.Scheme:  codebuild.New(awscb.NewFromConfig(*cfg)),
+		cfnstack.Scheme: cfnstack.New(awscfn.NewFromConfig(*cfg),
+			cfnstack.WithECSServiceResolver(ecsServiceResolver),
+			cfnstack.WithSFNClient(awssfn.NewFromConfig(*cfg))),
 	}
 }
 
@@ -532,6 +540,12 @@ func arnRef(arg string) (scheme, ref string, ok bool) {
 	case "codebuild":
 		if strings.HasPrefix(resource, "build/") {
 			return codebuild.Scheme, arg, true
+		}
+	case "cloudformation":
+		// arn:aws:cloudformation:...:stack/<name>/<id> — ListStackResources
+		// accepts the full stack ARN as StackName.
+		if strings.HasPrefix(resource, "stack/") {
+			return cfnstack.Scheme, arg, true
 		}
 	case "logs":
 		// arn:aws:logs:...:log-group:<name>[:*] -> the bare group name.

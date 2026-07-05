@@ -53,7 +53,8 @@ A raw ARN dispatches by its service, so you can paste one as-is. Schemes:
 `log-group`, `sfn-execution`, `sfn-state-machine` (tails its most recent
 execution), `batch-job`, `batch-queue` (every active job in a queue), `lambda`,
 `ecs-task` (one stream per container), `ecs-service` (every task in a
-service), `codebuild` (a build id/ARN or a project name).
+service), `codebuild` (a build id/ARN or a project name), `cfn-stack`
+(everything a CloudFormation stack logs).
 
 | Flag | Description |
 | --- | --- |
