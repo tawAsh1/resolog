@@ -36,6 +36,7 @@ The real backends use the standard AWS credential chain. The default backend is
 resolog log-group:/aws/lambda/my-fn                 # real-time tail
 resolog --backend poll -f log-group:/my/group       # historical, then follow
 resolog --backend poll --since 1h --sort -t sfn-execution:<execution-arn>   # a finished run, in time order
+resolog --backend poll --since "2026-07-05 09:00" --until "2026-07-05 10:00" --filter '?ERROR ?WARN' log-group:/my/group   # a window, server-side filtered
 
 resolog arn:aws:ecs:us-east-1:123:task/prod/abc123  # paste a raw ARN, no scheme needed
 
@@ -48,9 +49,22 @@ resolog ls log-group /aws/lambda/
 References are a raw resource ARN, `<scheme>:<rest>`, or a bare log group name.
 A raw ARN dispatches by its service, so you can paste one as-is. Schemes:
 `log-group`, `sfn-execution`, `batch-job`, `lambda`, `ecs-task` (one stream per
-container). Flags: `--backend
-live|poll`, `-f` follow, `--since 10m`, `--until 5m` (window upper bound, poll),
-`--sort` (poll only; see Ordering), `-t` timestamps, `--no-color`.
+container).
+
+| Flag | Description |
+| --- | --- |
+| `--backend live\|poll` | `live` (StartLiveTail, default) or `poll` (FilterLogEvents, historical) |
+| `-f` | keep polling for new events (poll backend) |
+| `--since` | only fetch events at/after this time: a duration ago (`10m`, `1h30m`) or an absolute time (RFC3339, `2026-07-05 09:00`, `15:04`) |
+| `--until` | only fetch events at/before this time; pair with `--since` for a window. Same forms as `--since` |
+| `--filter` | CloudWatch Logs filter pattern, applied server-side (both backends) |
+| `--grep` | client-side regexp; only events whose message matches are shown |
+| `--sort` | poll only; buffer and print in time order across streams (see Ordering) |
+| `-t` | show timestamps |
+| `--no-color` | disable colored output |
+
+`--filter` and `--grep` compose: `--filter` narrows what CloudWatch sends over
+the wire, `--grep` further narrows what gets printed.
 
 ## Ordering
 
@@ -89,8 +103,8 @@ resolog.Tail(ctx, res, livetail.New(logsClient), sink)
 
 ## Status
 
-v0, early. Every resolver and backend is implemented and unit-tested, but the
-real-AWS paths have not been exercised in production yet. Extracted from
+v0, still young, but now exercised against real production AWS workloads, not
+just unit tests. Extracted from
 [batchkoi](https://github.com/tawAsh1/batchkoi)'s log tailer.
 
 ## License
