@@ -45,15 +45,31 @@ type Backend struct {
 	// account is the AWS account id that owns the log groups. region and account
 	// are needed because StartLiveTail identifies log groups by ARN, but a Source
 	// carries only the group name; see arnFor.
-	account string
+	account       string
+	filterPattern string
+}
+
+// Option configures a live Backend.
+type Option func(*Backend)
+
+// WithFilterPattern sets a CloudWatch Logs filter pattern applied server-side:
+// it is passed as LogEventFilterPattern on every StartLiveTail session this
+// backend opens, so only matching events are streamed down. Empty (the
+// default) means no filter.
+func WithFilterPattern(p string) Option {
+	return func(b *Backend) { b.filterPattern = p }
 }
 
 // New builds a live Backend from a CloudWatch Logs client. region and account
 // (the AWS region and account id that own the log groups) are required: a Source
 // names its log group, but StartLiveTail identifies log groups by ARN, so the
 // backend rebuilds the ARN from these.
-func New(api API, region, account string) *Backend {
-	return &Backend{api: api, region: region, account: account}
+func New(api API, region, account string, opts ...Option) *Backend {
+	b := &Backend{api: api, region: region, account: account}
+	for _, fn := range opts {
+		fn(b)
+	}
+	return b
 }
 
 // arnFor builds the log-group ARN StartLiveTail wants from a bare group name.
@@ -88,6 +104,9 @@ func (b *Backend) Stream(ctx context.Context, src resolog.Source) (<-chan resolo
 	in := &cwl.StartLiveTailInput{LogGroupIdentifiers: []string{arn}}
 	if src.LogStream != "" {
 		in.LogStreamNames = []string{src.LogStream}
+	}
+	if b.filterPattern != "" {
+		in.LogEventFilterPattern = aws.String(b.filterPattern)
 	}
 	out, err := b.api.StartLiveTail(ctx, in)
 	if err != nil {

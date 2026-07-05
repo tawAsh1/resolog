@@ -83,6 +83,7 @@ func runTail(argv []string) error {
 	showTime := fs.Bool("t", false, "show timestamps")
 	sortByTime := fs.Bool("sort", false, "buffer and print in time order across streams (needs --backend poll, no -f)")
 	sortMax := fs.Int("sort-max", 1_000_000, "max events --sort buffers before erroring (0 = unlimited)")
+	filterPattern := fs.String("filter", "", "CloudWatch Logs filter pattern, applied server-side (both backends)")
 	fs.Usage = usage(fs)
 	if err := fs.Parse(argv); err != nil {
 		return err
@@ -114,7 +115,7 @@ func runTail(argv []string) error {
 		return fmt.Errorf("scheme %q is unavailable (AWS config may have failed to load)", scheme)
 	}
 
-	backend, err := buildBackend(ctx, *backendName, cfg, poll.Options{Follow: *follow, Since: sinceTime, Until: untilTime})
+	backend, err := buildBackend(ctx, *backendName, cfg, poll.Options{Follow: *follow, Since: sinceTime, Until: untilTime, FilterPattern: *filterPattern})
 	if err != nil {
 		return err
 	}
@@ -399,7 +400,14 @@ func buildBackend(ctx context.Context, name string, cfg *aws.Config, opts poll.O
 		if err != nil {
 			return nil, fmt.Errorf("backend %q: %w", name, err)
 		}
-		return livetail.New(cwl.NewFromConfig(*cfg), cfg.Region, account), nil
+		// opts.FilterPattern doubles as the live backend's filter: both backends
+		// take the same --filter flag, so the poll Options struct carries it
+		// through even though only poll.New consumes Options directly.
+		var livetailOpts []livetail.Option
+		if opts.FilterPattern != "" {
+			livetailOpts = append(livetailOpts, livetail.WithFilterPattern(opts.FilterPattern))
+		}
+		return livetail.New(cwl.NewFromConfig(*cfg), cfg.Region, account, livetailOpts...), nil
 	default:
 		return nil, fmt.Errorf("unknown backend %q", name)
 	}
