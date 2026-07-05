@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"regexp"
 	"runtime/debug"
 	"strings"
 	"syscall"
@@ -77,12 +78,14 @@ func runTail(argv []string) error {
 	fs := flag.NewFlagSet("resolog", flag.ContinueOnError)
 	backendName := fs.String("backend", "live", "backend: live|poll")
 	follow := fs.Bool("f", false, "keep polling for new events (poll backend)")
-	since := fs.Duration("since", 0, "only fetch events newer than this ago, e.g. 10m (poll backend)")
-	until := fs.Duration("until", 0, "only fetch events older than this ago; pair with --since for a window (poll backend)")
+	since := fs.String("since", "", "only fetch events at/after this time (poll backend): a duration ago (10m, 1h30m), or an absolute time (2026-07-05T14:03:00+09:00, \"2026-07-05 14:03:00\", 15:04:05)")
+	until := fs.String("until", "", "only fetch events at/before this time; pair with --since for a window (poll backend). Same forms as --since")
 	noColor := fs.Bool("no-color", false, "disable colored output")
 	showTime := fs.Bool("t", false, "show timestamps")
 	sortByTime := fs.Bool("sort", false, "buffer and print in time order across streams (needs --backend poll, no -f)")
 	sortMax := fs.Int("sort-max", 1_000_000, "max events --sort buffers before erroring (0 = unlimited)")
+	filterPattern := fs.String("filter", "", "CloudWatch Logs filter pattern, applied server-side (both backends)")
+	grep := fs.String("grep", "", "client-side regexp; only events whose message matches are shown")
 	fs.Usage = usage(fs)
 	if err := fs.Parse(argv); err != nil {
 		return err
@@ -95,6 +98,24 @@ func runTail(argv []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	now := time.Now()
+	sinceTime, err := parseTimeRef(*since, now)
+	if err != nil {
+		return fmt.Errorf("--since: %w", err)
+	}
+	untilTime, err := parseTimeRef(*until, now)
+	if err != nil {
+		return fmt.Errorf("--until: %w", err)
+	}
+
+	var grepRe *regexp.Regexp
+	if *grep != "" {
+		grepRe, err = regexp.Compile(*grep)
+		if err != nil {
+			return fmt.Errorf("--grep: %w", err)
+		}
+	}
+
 	cfg := loadConfig(ctx)
 	resolvers := buildResolvers(cfg)
 
@@ -104,14 +125,7 @@ func runTail(argv []string) error {
 		return fmt.Errorf("scheme %q is unavailable (AWS config may have failed to load)", scheme)
 	}
 
-	var sinceTime, untilTime time.Time
-	if *since > 0 {
-		sinceTime = time.Now().Add(-*since)
-	}
-	if *until > 0 {
-		untilTime = time.Now().Add(-*until)
-	}
-	backend, err := buildBackend(ctx, *backendName, cfg, poll.Options{Follow: *follow, Since: sinceTime, Until: untilTime})
+	backend, err := buildBackend(ctx, *backendName, cfg, poll.Options{Follow: *follow, Since: sinceTime, Until: untilTime, FilterPattern: *filterPattern})
 	if err != nil {
 		return err
 	}
@@ -131,11 +145,57 @@ func runTail(argv []string) error {
 		}
 		sink = resolog.SortingSink{Inner: renderer, Limit: *sortMax}
 	}
+	// --grep must sit outside --sort: it decides what enters the sort buffer in
+	// the first place, so dropped events never take up space in it.
+	if grepRe != nil {
+		sink = resolog.FilterSink{Inner: sink, Keep: func(ev resolog.Event) bool { return grepRe.MatchString(ev.Message) }}
+	}
 
 	onError := func(s resolog.Source, err error) {
 		fmt.Fprintf(os.Stderr, "resolog: %s: %v\n", s.LogGroup, err)
 	}
 	return resolog.Tail(ctx, res, backend, sink, resolog.WithErrorHandler(onError))
+}
+
+// timeRefForms lists the accepted --since/--until forms, shared between the
+// flag help text and parseTimeRef's error message so they can't drift apart.
+const timeRefForms = `a duration ago (e.g. "10m", "1h30m"), ` +
+	`an RFC3339 timestamp (e.g. "2026-07-05T14:03:00+09:00"), ` +
+	`"2006-01-02T15:04:05" or "2006-01-02 15:04:05" (seconds optional, local time), ` +
+	`or a bare time-of-day "15:04" / "15:04:05" (today, local time)`
+
+// parseTimeRef parses a --since/--until value relative to now. An empty string
+// means "unset" and returns the zero Time, matching today's behavior. Accepted
+// forms, tried in order: a Go duration (subtracted from now), RFC3339, the
+// local "2006-01-02T15:04:05"/"2006-01-02 15:04:05" forms (seconds optional),
+// and a bare "15:04"/"15:04:05" time-of-day (today, local).
+func parseTimeRef(s string, now time.Time) (time.Time, error) {
+	if s == "" {
+		return time.Time{}, nil
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		return now.Add(-d), nil
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, nil
+	}
+	for _, layout := range []string{
+		"2006-01-02T15:04:05",
+		"2006-01-02T15:04",
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
+		"15:04:05",
+		"15:04",
+	} {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			if layout == "15:04:05" || layout == "15:04" {
+				// Bare time-of-day: anchor to today's date in local time.
+				t = time.Date(now.Year(), now.Month(), now.Day(), t.Hour(), t.Minute(), t.Second(), 0, time.Local)
+			}
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("invalid time %q: expected %s", s, timeRefForms)
 }
 
 // gutterCap returns the max width for the label gutter, based on the terminal.
@@ -229,6 +289,11 @@ usage: resolog [flags] <ref>
 
   ls filters: log-group=<prefix>  sfn-execution=<state-machine-arn>
               batch-job=<queue>   lambda=<name-prefix>  ecs-task=<cluster>
+
+  --since/--until accept a duration ago ("10m", "1h30m") or an absolute time:
+  RFC3339 ("2026-07-05T14:03:00+09:00"), "2026-07-05 14:03:00" (seconds
+  optional, local time), or a bare "15:04"/"15:04:05" (today, local time).
+  Example: --since "2026-07-05 09:00" --until "2026-07-05 10:00"
 
 flags:
 `)
@@ -350,7 +415,14 @@ func buildBackend(ctx context.Context, name string, cfg *aws.Config, opts poll.O
 		if err != nil {
 			return nil, fmt.Errorf("backend %q: %w", name, err)
 		}
-		return livetail.New(cwl.NewFromConfig(*cfg), cfg.Region, account), nil
+		// opts.FilterPattern doubles as the live backend's filter: both backends
+		// take the same --filter flag, so the poll Options struct carries it
+		// through even though only poll.New consumes Options directly.
+		var livetailOpts []livetail.Option
+		if opts.FilterPattern != "" {
+			livetailOpts = append(livetailOpts, livetail.WithFilterPattern(opts.FilterPattern))
+		}
+		return livetail.New(cwl.NewFromConfig(*cfg), cfg.Region, account, livetailOpts...), nil
 	default:
 		return nil, fmt.Errorf("unknown backend %q", name)
 	}

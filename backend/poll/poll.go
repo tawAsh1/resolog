@@ -40,6 +40,12 @@ type Options struct {
 	// EndTime). Zero means "no upper bound". Pair with Since for a window, or to
 	// scope a finished resource's read so later/foreign lines aren't pulled in.
 	Until time.Time
+
+	// FilterPattern, if non-empty, is a CloudWatch Logs filter pattern passed
+	// through to FilterLogEvents so matching happens server-side. Empty means no
+	// filter (all events). See the CloudWatch Logs filter-pattern syntax docs for
+	// the mini-language ("?ERROR ?WARN", metric-filter style, etc.).
+	FilterPattern string
 }
 
 // Backend pages historical (and, in follow mode, ongoing) events for a source.
@@ -110,6 +116,9 @@ func (b *Backend) pollOnce(ctx context.Context, src resolog.Source, startMillis 
 	}
 	if !b.opts.Until.IsZero() {
 		in.EndTime = aws.Int64(b.opts.Until.UnixMilli())
+	}
+	if b.opts.FilterPattern != "" {
+		in.FilterPattern = aws.String(b.opts.FilterPattern)
 	}
 
 	for {

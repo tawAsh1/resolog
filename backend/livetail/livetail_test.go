@@ -1,13 +1,60 @@
 package livetail
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	cwl "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
 	cwltypes "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs/types"
 
 	"github.com/tawAsh1/resolog"
 )
+
+// fakeAPI records the most recent StartLiveTailInput and returns an error, so
+// tests can inspect the request without needing a working event stream (the
+// SDK's StartLiveTailOutput event stream isn't constructible outside the SDK;
+// see the package doc comment).
+type fakeAPI struct {
+	lastIn *cwl.StartLiveTailInput
+}
+
+func (f *fakeAPI) StartLiveTail(_ context.Context, in *cwl.StartLiveTailInput, _ ...func(*cwl.Options)) (*cwl.StartLiveTailOutput, error) {
+	f.lastIn = in
+	return nil, errors.New("fake: no live session")
+}
+
+// WithFilterPattern should be passed through as LogEventFilterPattern.
+func TestStreamSetsFilterPatternFromOption(t *testing.T) {
+	api := &fakeAPI{}
+	b := New(api, "us-east-1", "111", WithFilterPattern("?ERROR ?WARN"))
+	if _, err := b.Stream(context.Background(), resolog.Source{LogGroup: "g"}); err == nil {
+		t.Fatal("expected the fake API's error to surface")
+	}
+	if api.lastIn == nil || api.lastIn.LogEventFilterPattern == nil {
+		t.Fatal("LogEventFilterPattern not set")
+	}
+	if got := *api.lastIn.LogEventFilterPattern; got != "?ERROR ?WARN" {
+		t.Errorf("LogEventFilterPattern = %q, want %q", got, "?ERROR ?WARN")
+	}
+}
+
+// Without WithFilterPattern, LogEventFilterPattern must stay nil (no filter),
+// and New must remain usable with no options (backward compatibility).
+func TestStreamLeavesFilterPatternUnsetByDefault(t *testing.T) {
+	api := &fakeAPI{}
+	b := New(api, "us-east-1", "111")
+	if _, err := b.Stream(context.Background(), resolog.Source{LogGroup: "g"}); err == nil {
+		t.Fatal("expected the fake API's error to surface")
+	}
+	if api.lastIn == nil {
+		t.Fatal("no request recorded")
+	}
+	if api.lastIn.LogEventFilterPattern != nil {
+		t.Errorf("LogEventFilterPattern = %q, want nil", *api.lastIn.LogEventFilterPattern)
+	}
+}
 
 func TestConvertFoldsStreamForGroupWideSource(t *testing.T) {
 	src := resolog.Source{Key: "g", Label: "mygroup", LogGroup: "g"} // no LogStream: group-wide

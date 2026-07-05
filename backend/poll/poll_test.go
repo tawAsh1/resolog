@@ -30,6 +30,42 @@ func (f *fakeAPI) FilterLogEvents(ctx context.Context, in *cwl.FilterLogEventsIn
 	return p, nil
 }
 
+// FilterPattern should be passed through as FilterLogEvents FilterPattern.
+func TestStreamSetsFilterPattern(t *testing.T) {
+	api := &fakeAPI{}
+	b := New(api, Options{FilterPattern: "?ERROR ?WARN"})
+	ch, err := b.Stream(context.Background(), resolog.Source{LogGroup: "g"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range ch { // drain
+	}
+	if api.lastIn == nil || api.lastIn.FilterPattern == nil {
+		t.Fatal("FilterPattern not set")
+	}
+	if got := *api.lastIn.FilterPattern; got != "?ERROR ?WARN" {
+		t.Errorf("FilterPattern = %q, want %q", got, "?ERROR ?WARN")
+	}
+}
+
+// An unset FilterPattern must leave the input field nil (no filter).
+func TestStreamLeavesFilterPatternUnsetByDefault(t *testing.T) {
+	api := &fakeAPI{}
+	b := New(api, Options{})
+	ch, err := b.Stream(context.Background(), resolog.Source{LogGroup: "g"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range ch {
+	}
+	if api.lastIn == nil {
+		t.Fatal("no request recorded")
+	}
+	if api.lastIn.FilterPattern != nil {
+		t.Errorf("FilterPattern = %q, want nil", *api.lastIn.FilterPattern)
+	}
+}
+
 // Until should be passed through as FilterLogEvents EndTime.
 func TestStreamSetsEndTimeFromUntil(t *testing.T) {
 	api := &fakeAPI{}

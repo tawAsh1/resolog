@@ -36,6 +36,7 @@ gh attestation verify resolog_*.tar.gz --repo tawAsh1/resolog
 resolog log-group:/aws/lambda/my-fn                 # リアルタイムに tail
 resolog --backend poll -f log-group:/my/group       # 履歴を出してから追従
 resolog --backend poll --since 1h --sort -t sfn-execution:<実行ARN>   # 完了した実行を時刻順で
+resolog --backend poll --since "2026-07-05 09:00" --until "2026-07-05 10:00" --filter '?ERROR ?WARN' log-group:/my/group   # 窓を絞ってサーバー側でフィルタ
 
 resolog arn:aws:ecs:us-east-1:123:task/prod/abc123  # 生 ARN をそのまま貼れる(スキーム不要)
 
@@ -45,11 +46,27 @@ resolog ls ecs-task <クラスタ>
 resolog ls log-group /aws/lambda/
 ```
 
-参照は生のリソース ARN、`<スキーム>:<残り>`、またはロググループ名そのままです。生 ARN は
-サービス名で振り分けられるので、そのまま貼れます。スキームは `log-group`、`sfn-execution`、
-`batch-job`、`lambda`、`ecs-task`(コンテナごとに1ストリーム)の5つ。フラグは `--backend live|poll`、
-`-f`(追従)、`--since 10m`、`--until 5m`(窓の上限、poll)、`--sort`(poll 専用、下記)、
-`-t`(タイムスタンプ)、`--no-color`。
+参照は生のリソース ARN、`<スキーム>:<残り>`、またはロググループ名そのままです。
+
+生 ARN はサービス名で振り分けられるので、そのまま貼れます。
+
+スキームは `log-group`、`sfn-execution`、`batch-job`、`lambda`、`ecs-task`(コンテナごとに1ストリーム)の5つです。
+
+| フラグ | 説明 |
+| --- | --- |
+| `--backend live\|poll` | `live`(StartLiveTail、既定)または `poll`(FilterLogEvents、履歴) |
+| `-f` | 新規イベントをポーリングし続ける(poll バックエンド) |
+| `--since` | この時刻以降のイベントだけ取得する。相対時間(`10m`、`1h30m`)か絶対時刻(RFC3339、`2026-07-05 09:00`、`15:04`) |
+| `--until` | この時刻以前のイベントだけ取得する。`--since` と組み合わせて窓にする。書式は `--since` と同じ |
+| `--filter` | CloudWatch Logs のフィルタパターン。サーバー側で適用される(両バックエンド共通) |
+| `--grep` | クライアント側の正規表現。メッセージがマッチしたイベントだけ表示する |
+| `--sort` | poll 専用。全ストリームをまたいで時刻順にバッファして出力する(下記「並び順」参照) |
+| `-t` | タイムスタンプを表示する |
+| `--no-color` | 色つき出力を無効化する |
+
+`--filter` と `--grep` は組み合わせられます。
+
+`--filter` は CloudWatch から届く時点で絞り込み、`--grep` はさらに表示する時点で絞り込みます。
 
 ## 並び順
 
@@ -84,9 +101,13 @@ resolog.Tail(ctx, res, livetail.New(logsClient), sink)
 
 ## 状態
 
-v0、まだ初期段階です。resolver と backend はすべて実装・テスト済みですが、本物の AWS を
-つないだ通し確認はまだです。[batchkoi](https://github.com/tawAsh1/batchkoi) のログ tailer を
-切り出したものです。
+v0、まだ初期段階です。
+
+resolver と backend はすべて実装・テスト済みです。
+
+本番の AWS 環境でも実際に動かして使えることを確認しています。
+
+[batchkoi](https://github.com/tawAsh1/batchkoi) のログ tailer を切り出したものです。
 
 ## ライセンス
 

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/tawAsh1/resolog"
 	"github.com/tawAsh1/resolog/resolver/batch"
@@ -54,5 +56,51 @@ func TestSplitRef(t *testing.T) {
 				t.Errorf("splitRef(%q) = (%q, %q), want (%q, %q)", c.arg, scheme, ref, c.scheme, c.ref)
 			}
 		})
+	}
+}
+
+// TestParseTimeRef exercises every accepted --since/--until form against a
+// fixed "now" so results are deterministic.
+func TestParseTimeRef(t *testing.T) {
+	now := time.Date(2026, 7, 5, 14, 30, 0, 0, time.Local)
+
+	cases := []struct {
+		name string
+		in   string
+		want time.Time
+	}{
+		{"empty is unset", "", time.Time{}},
+		{"duration minutes", "10m", now.Add(-10 * time.Minute)},
+		{"duration hour+minutes", "1h30m", now.Add(-90 * time.Minute)},
+		{"rfc3339", "2026-07-05T14:03:00+09:00", time.Date(2026, 7, 5, 14, 3, 0, 0, time.FixedZone("", 9*60*60))},
+		{"date-time T with seconds", "2026-07-05T09:00:00", time.Date(2026, 7, 5, 9, 0, 0, 0, time.Local)},
+		{"date-time T without seconds", "2026-07-05T09:00", time.Date(2026, 7, 5, 9, 0, 0, 0, time.Local)},
+		{"date-time space with seconds", "2026-07-05 09:00:00", time.Date(2026, 7, 5, 9, 0, 0, 0, time.Local)},
+		{"date-time space without seconds", "2026-07-05 09:00", time.Date(2026, 7, 5, 9, 0, 0, 0, time.Local)},
+		{"time-of-day with seconds", "09:00:00", time.Date(2026, 7, 5, 9, 0, 0, 0, time.Local)},
+		{"time-of-day without seconds", "09:00", time.Date(2026, 7, 5, 9, 0, 0, 0, time.Local)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := parseTimeRef(c.in, now)
+			if err != nil {
+				t.Fatalf("parseTimeRef(%q) error: %v", c.in, err)
+			}
+			if !got.Equal(c.want) {
+				t.Errorf("parseTimeRef(%q) = %v, want %v", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+// TestParseTimeRefRejectsGarbage checks that an unparseable value returns a
+// helpful error rather than silently falling back to the zero time.
+func TestParseTimeRefRejectsGarbage(t *testing.T) {
+	_, err := parseTimeRef("not-a-time", time.Now())
+	if err == nil {
+		t.Fatal("expected an error for an unparseable time reference")
+	}
+	if !strings.Contains(err.Error(), "not-a-time") {
+		t.Errorf("error %q should mention the bad input", err)
 	}
 }
