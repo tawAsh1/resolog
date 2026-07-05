@@ -23,6 +23,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	awsbatch "github.com/aws/aws-sdk-go-v2/service/batch"
 	cwl "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
+	awscb "github.com/aws/aws-sdk-go-v2/service/codebuild"
 	awsecs "github.com/aws/aws-sdk-go-v2/service/ecs"
 	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
 	awssfn "github.com/aws/aws-sdk-go-v2/service/sfn"
@@ -33,10 +34,14 @@ import (
 	"github.com/tawAsh1/resolog/backend/livetail"
 	"github.com/tawAsh1/resolog/backend/poll"
 	"github.com/tawAsh1/resolog/resolver/batch"
+	"github.com/tawAsh1/resolog/resolver/batchqueue"
+	"github.com/tawAsh1/resolog/resolver/codebuild"
 	"github.com/tawAsh1/resolog/resolver/ecs"
+	"github.com/tawAsh1/resolog/resolver/ecsservice"
 	"github.com/tawAsh1/resolog/resolver/lambda"
 	"github.com/tawAsh1/resolog/resolver/loggroup"
 	"github.com/tawAsh1/resolog/resolver/sfn"
+	"github.com/tawAsh1/resolog/resolver/sfnmachine"
 )
 
 // version is overridden at build time via -ldflags "-X main.version=...".
@@ -283,12 +288,19 @@ usage: resolog [flags] <ref>
   A raw ARN dispatches by its service, so you can paste one as-is. Schemes:
     log-group:<group[:stream]>   tail a log group (default if no scheme)
     sfn-execution:<arn>          tail a Step Functions execution (primary)
+    sfn-state-machine:<arn>      tail a state machine's most recent execution
     batch-job:<jobId>            tail an AWS Batch job
+    batch-queue:<queue>          tail every active job in a queue
     lambda:<name>                tail a Lambda function
     ecs-task:<arn|cluster/id>    tail an ECS task (one stream per container)
+    ecs-service:<cluster/svc>    tail an ECS service's tasks
+    codebuild:<buildId|project>  tail a CodeBuild build or its latest run
 
-  ls filters: log-group=<prefix>  sfn-execution=<state-machine-arn>
-              batch-job=<queue>   lambda=<name-prefix>  ecs-task=<cluster>
+  ls filters: log-group=<prefix>       sfn-execution=<state-machine-arn>
+              sfn-state-machine=<prefix (empty = all)>
+              batch-job=<queue>        batch-queue=<prefix (empty = all)>
+              lambda=<name-prefix>     ecs-task=<cluster>
+              ecs-service=<cluster>    codebuild=<project>
 
   --since/--until accept a duration ago ("10m", "1h30m") or an absolute time:
   RFC3339 ("2026-07-05T14:03:00+09:00"), "2026-07-05 14:03:00" (seconds
@@ -322,16 +334,24 @@ func buildResolvers(cfg *aws.Config) map[string]resolog.Resolver {
 	}
 	batchResolver := batch.New(awsbatch.NewFromConfig(*cfg))
 	ecsResolver := ecs.New(awsecs.NewFromConfig(*cfg))
+	// The sfn resolver delegates running Batch / ECS tasks to their resolvers
+	// so it can tail work that hasn't emitted a log stream into the history yet.
+	sfnResolver := sfn.New(awssfn.NewFromConfig(*cfg),
+		sfn.WithBatchResolver(batchResolver),
+		sfn.WithECSResolver(ecsResolver))
 	return map[string]resolog.Resolver{
 		loggroup.Scheme: loggroup.New(loggroup.WithClient(cwl.NewFromConfig(*cfg))),
 		batch.Scheme:    batchResolver,
-		// The sfn resolver delegates running Batch / ECS tasks to their resolvers
-		// so it can tail work that hasn't emitted a log stream into the history yet.
-		sfn.Scheme: sfn.New(awssfn.NewFromConfig(*cfg),
-			sfn.WithBatchResolver(batchResolver),
-			sfn.WithECSResolver(ecsResolver)),
-		lambda.Scheme: lambda.New(awslambda.NewFromConfig(*cfg)),
-		ecs.Scheme:    ecsResolver,
+		sfn.Scheme:      sfnResolver,
+		lambda.Scheme:   lambda.New(awslambda.NewFromConfig(*cfg)),
+		ecs.Scheme:      ecsResolver,
+		// The remaining schemes are composites that delegate to the resolvers
+		// above: each picks (or polls for) resources to hand off, and passes the
+		// delegate's Resolution through unchanged.
+		sfnmachine.Scheme: sfnmachine.New(awssfn.NewFromConfig(*cfg), sfnmachine.WithExecutionResolver(sfnResolver)),
+		batchqueue.Scheme: batchqueue.New(awsbatch.NewFromConfig(*cfg), batchqueue.WithBatchResolver(batchResolver)),
+		ecsservice.Scheme: ecsservice.New(awsecs.NewFromConfig(*cfg), ecsservice.WithECSResolver(ecsResolver)),
+		codebuild.Scheme:  codebuild.New(awscb.NewFromConfig(*cfg)),
 	}
 }
 
@@ -375,14 +395,24 @@ func arnRef(arg string) (scheme, ref string, ok bool) {
 		if strings.HasPrefix(resource, "execution:") {
 			return sfn.Scheme, arg, true
 		}
+		if strings.HasPrefix(resource, "stateMachine:") {
+			return sfnmachine.Scheme, arg, true
+		}
 	case "ecs":
 		if strings.HasPrefix(resource, "task/") {
 			return ecs.Scheme, arg, true
+		}
+		if strings.HasPrefix(resource, "service/") {
+			return ecsservice.Scheme, arg, true
 		}
 	case "batch":
 		// The batch resolver keys off the bare job id, not the ARN.
 		if id := strings.TrimPrefix(resource, "job/"); id != resource {
 			return batch.Scheme, id, true
+		}
+	case "codebuild":
+		if strings.HasPrefix(resource, "build/") {
+			return codebuild.Scheme, arg, true
 		}
 	case "logs":
 		// arn:aws:logs:...:log-group:<name>[:*] -> the bare group name.

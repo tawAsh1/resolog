@@ -7,21 +7,29 @@ import (
 
 	"github.com/tawAsh1/resolog"
 	"github.com/tawAsh1/resolog/resolver/batch"
+	"github.com/tawAsh1/resolog/resolver/batchqueue"
+	"github.com/tawAsh1/resolog/resolver/codebuild"
 	"github.com/tawAsh1/resolog/resolver/ecs"
+	"github.com/tawAsh1/resolog/resolver/ecsservice"
 	"github.com/tawAsh1/resolog/resolver/lambda"
 	"github.com/tawAsh1/resolog/resolver/loggroup"
 	"github.com/tawAsh1/resolog/resolver/sfn"
+	"github.com/tawAsh1/resolog/resolver/sfnmachine"
 )
 
 // resolvers is the set of known schemes, sans AWS clients — splitRef only needs
 // the keys.
 func testResolvers() map[string]resolog.Resolver {
 	return map[string]resolog.Resolver{
-		loggroup.Scheme: nil,
-		batch.Scheme:    nil,
-		sfn.Scheme:      nil,
-		lambda.Scheme:   nil,
-		ecs.Scheme:      nil,
+		loggroup.Scheme:   nil,
+		batch.Scheme:      nil,
+		sfn.Scheme:        nil,
+		lambda.Scheme:     nil,
+		ecs.Scheme:        nil,
+		sfnmachine.Scheme: nil,
+		batchqueue.Scheme: nil,
+		ecsservice.Scheme: nil,
+		codebuild.Scheme:  nil,
 	}
 }
 
@@ -38,12 +46,20 @@ func TestSplitRef(t *testing.T) {
 		{"batch arn", "arn:aws:batch:us-east-1:111:job/abc-123", batch.Scheme, "abc-123"},
 		// Log-group ARN reduces to the bare group name.
 		{"logs arn", "arn:aws:logs:us-east-1:111:log-group:/my/group:*", loggroup.Scheme, "/my/group"},
-		// A state-machine ARN is not an execution; no resolver claims it, so it
-		// falls through to the bare-log-group form.
-		{"sfn state machine arn falls through", "arn:aws:states:us-east-1:111:stateMachine:sm", loggroup.Scheme, "arn:aws:states:us-east-1:111:stateMachine:sm"},
+		// A state-machine ARN dispatches to sfnmachine, which resolves its most
+		// recent execution.
+		{"sfn state machine arn", "arn:aws:states:us-east-1:111:stateMachine:sm", sfnmachine.Scheme, "arn:aws:states:us-east-1:111:stateMachine:sm"},
+		// An ECS service ARN dispatches to ecsservice.
+		{"ecs service arn", "arn:aws:ecs:us-east-1:111:service/prod/my-svc", ecsservice.Scheme, "arn:aws:ecs:us-east-1:111:service/prod/my-svc"},
+		// A CodeBuild build ARN dispatches to codebuild.
+		{"codebuild arn", "arn:aws:codebuild:us-east-1:111:build/proj:abc-uuid", codebuild.Scheme, "arn:aws:codebuild:us-east-1:111:build/proj:abc-uuid"},
 		// Explicit scheme shorthand still works.
 		{"explicit scheme", "batch-job:abc-123", batch.Scheme, "abc-123"},
 		{"ecs cluster/id shorthand", "ecs-task:prod/abc", ecs.Scheme, "prod/abc"},
+		{"batch queue shorthand", "batch-queue:my-queue", batchqueue.Scheme, "my-queue"},
+		{"ecs service shorthand", "ecs-service:prod/my-svc", ecsservice.Scheme, "prod/my-svc"},
+		{"codebuild build id shorthand", "codebuild:proj:abc-uuid", codebuild.Scheme, "proj:abc-uuid"},
+		{"codebuild project name shorthand", "codebuild:my-project", codebuild.Scheme, "my-project"},
 		// Bare names.
 		{"bare log group", "/aws/lambda/my-fn", loggroup.Scheme, "/aws/lambda/my-fn"},
 		{"log-group with stream", "log-group:/my/group:my-stream", loggroup.Scheme, "/my/group:my-stream"},
