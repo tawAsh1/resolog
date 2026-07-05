@@ -101,6 +101,20 @@ sink := resolog.NewRenderer(os.Stdout, true, false)
 resolog.Tail(ctx, res, livetail.New(logsClient), sink)
 ```
 
+## Integration tests
+
+Unit tests use fakes; `integration/` (build tag `integration`) exercises the
+loggroup + poll backend and the sfn resolver against a real-ish AWS API via
+[LocalStack](https://github.com/localstack/localstack) (community edition).
+Run them with:
+
+```sh
+make integration-test   # spins up LocalStack in Docker, runs the tests, tears down
+```
+
+They're skipped by plain `go test ./...` and require Docker; see
+`integration/*_test.go` for what's covered.
+
 ## Status
 
 v0, still young, but now exercised against real production AWS workloads, not

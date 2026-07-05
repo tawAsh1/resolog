@@ -1,0 +1,51 @@
+# Integration: exercises resolvers + the poll backend against a real-ish AWS
+# API surface via LocalStack (community edition), as a service container.
+# Complements ci.yml's fake-backed unit tests, which never hit the network.
+#
+# Security: actions are pinned to full commit SHAs, the workflow gets
+# read-only permissions, and checkout does not persist credentials — same
+# conventions as ci.yml.
+name: Integration
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  integration-test:
+    runs-on: ubuntu-latest
+    services:
+      localstack:
+        # Community edition, pinned by digest — see the Makefile for why
+        # (the unified `latest`/`stable` tags now gate behind a license).
+        image: localstack/localstack@sha256:b279c01f4cfb8f985a482e4014cabc1e2697b9d7a6c8c8db2e40f4d9f93687c7
+        ports:
+          - 4566:4566
+        env:
+          SERVICES: logs,stepfunctions,sts
+        options: >-
+          --health-cmd "curl -fs http://localhost:4566/_localstack/health"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: go.mod
+
+      - name: go test (integration)
+        env:
+          AWS_ENDPOINT_URL: http://localhost:4566
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_REGION: us-east-1
+        run: go test -tags integration -v -count=1 ./integration/...
