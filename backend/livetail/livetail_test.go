@@ -3,6 +3,8 @@ package livetail
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -227,6 +229,48 @@ func TestStreamFailsAllSourcesOfAFailedSession(t *testing.T) {
 	}
 	if got := len(api.calls()); got != 1 {
 		t.Errorf("got %d StartLiveTail calls, want 1 (no per-source retry)", got)
+	}
+}
+
+// The session-limit error carries actionable guidance and still unwraps to
+// the SDK exception for callers that inspect it.
+func TestStreamWrapsSessionLimitError(t *testing.T) {
+	limitErr := &cwltypes.LimitExceededException{Message: aws.String("too many live tail sessions")}
+	api := &fakeAPI{err: limitErr}
+	b := newTestBackend(api)
+
+	_, err := b.Stream(context.Background(), resolog.Source{LogGroup: "g"})
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if want := "live tail session limit reached"; !strings.Contains(err.Error(), want) {
+		t.Errorf("err = %q, want it to contain %q", err, want)
+	}
+	if want := "--backend poll"; !strings.Contains(err.Error(), want) {
+		t.Errorf("err = %q, want it to suggest %q", err, want)
+	}
+	var unwrapped *cwltypes.LimitExceededException
+	if !errors.As(err, &unwrapped) {
+		t.Error("wrapped error should still unwrap to LimitExceededException")
+	}
+}
+
+// wrapSessionErr must pass non-limit errors through untouched, and find the
+// limit exception through wrapping (the SDK reports operation errors wrapped).
+func TestWrapSessionErr(t *testing.T) {
+	plain := errors.New("plain")
+	if got := wrapSessionErr(plain); got != plain {
+		t.Errorf("non-limit error should pass through, got %v", got)
+	}
+	wrapped := fmt.Errorf("operation error CloudWatch Logs: StartLiveTail: %w",
+		&cwltypes.LimitExceededException{Message: aws.String("cap")})
+	got := wrapSessionErr(wrapped)
+	if !strings.Contains(got.Error(), "live tail session limit reached") {
+		t.Errorf("wrapped limit error not detected: %v", got)
+	}
+	var limit *cwltypes.LimitExceededException
+	if !errors.As(got, &limit) {
+		t.Error("guidance wrapper must preserve the underlying exception")
 	}
 }
 

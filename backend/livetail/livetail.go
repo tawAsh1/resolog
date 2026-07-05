@@ -16,6 +16,7 @@ package livetail
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -190,6 +191,7 @@ func (b *Backend) openSession(ctx context.Context, plan sessionPlan) {
 			return
 		}
 	}
+	err = wrapSessionErr(err)
 	for _, s := range plan.subs {
 		s.err = err
 		close(s.ready)
@@ -215,6 +217,18 @@ func (b *Backend) sessionInput(plan sessionPlan) (*cwl.StartLiveTailInput, error
 		in.LogEventFilterPattern = aws.String(b.filterPattern)
 	}
 	return in, nil
+}
+
+// wrapSessionErr adds actionable guidance to the failure batching makes more
+// likely: the per-account cap on concurrent Live Tail sessions is small, so
+// LimitExceededException is the expected way StartLiveTail says no when other
+// sessions (this run's earlier batches, or another tool's) hold the slots.
+func wrapSessionErr(err error) error {
+	var limit *cwltypes.LimitExceededException
+	if errors.As(err, &limit) {
+		return fmt.Errorf("live tail session limit reached; try --backend poll, or narrow the resource to fewer log groups: %w", err)
+	}
+	return err
 }
 
 // relay pumps one session's event stream into its subscribers until ctx is
