@@ -37,6 +37,8 @@ resolog log-group:/aws/lambda/my-fn                 # real-time tail
 resolog --backend poll -f log-group:/my/group       # historical, then follow
 resolog --backend poll --since 1h --sort -t sfn-execution:<execution-arn>   # a finished run, in time order
 resolog --backend poll --since "2026-07-05 09:00" --until "2026-07-05 10:00" --filter '?ERROR ?WARN' log-group:/my/group   # a window, server-side filtered
+resolog --output json log-group:/my/group | jq .message               # machine-readable, one JSON object per line
+resolog --fields level,msg log-group:/my/group                        # structured logs: show just these fields
 
 resolog arn:aws:ecs:us-east-1:123:task/prod/abc123  # paste a raw ARN, no scheme needed
 
@@ -59,12 +61,15 @@ container).
 | `--until` | only fetch events at/before this time; pair with `--since` for a window. Same forms as `--since` |
 | `--filter` | CloudWatch Logs filter pattern, applied server-side (both backends) |
 | `--grep` | client-side regexp; only events whose message matches are shown |
+| `--output text\|json` | `json` writes one compact JSON object per line (`{"time","group","stream","label","message"}`); `-t`/`--no-color` are ignored there |
+| `--fields` | comma-separated JSON fields (dot paths like `log.level`) to show instead of the full message; text output only. Non-JSON lines pass through unchanged |
 | `--sort` | poll only; buffer and print in time order across streams (see Ordering) |
 | `-t` | show timestamps |
 | `--no-color` | disable colored output |
 
 `--filter` and `--grep` compose: `--filter` narrows what CloudWatch sends over
-the wire, `--grep` further narrows what gets printed.
+the wire, `--grep` further narrows what gets printed. With `--fields`, `--grep`
+matches the extracted view — what you see is what it greps.
 
 ## Ordering
 
