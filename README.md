@@ -48,8 +48,10 @@ resolog ls log-group /aws/lambda/
 
 References are a raw resource ARN, `<scheme>:<rest>`, or a bare log group name.
 A raw ARN dispatches by its service, so you can paste one as-is. Schemes:
-`log-group`, `sfn-execution`, `batch-job`, `lambda`, `ecs-task` (one stream per
-container).
+`log-group`, `sfn-execution`, `sfn-state-machine` (tails its most recent
+execution), `batch-job`, `batch-queue` (every active job in a queue), `lambda`,
+`ecs-task` (one stream per container), `ecs-service` (every task in a
+service), `codebuild` (a build id/ARN or a project name).
 
 | Flag | Description |
 | --- | --- |
