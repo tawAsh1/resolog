@@ -10,6 +10,7 @@ import (
 	"github.com/tawAsh1/resolog"
 	"github.com/tawAsh1/resolog/resolver/batch"
 	"github.com/tawAsh1/resolog/resolver/batchqueue"
+	"github.com/tawAsh1/resolog/resolver/cfnstack"
 	"github.com/tawAsh1/resolog/resolver/codebuild"
 	"github.com/tawAsh1/resolog/resolver/ecs"
 	"github.com/tawAsh1/resolog/resolver/ecsservice"
@@ -32,6 +33,7 @@ func testResolvers() map[string]resolog.Resolver {
 		batchqueue.Scheme: nil,
 		ecsservice.Scheme: nil,
 		codebuild.Scheme:  nil,
+		cfnstack.Scheme:   nil,
 	}
 }
 
@@ -55,6 +57,10 @@ func TestSplitRef(t *testing.T) {
 		{"ecs service arn", "arn:aws:ecs:us-east-1:111:service/prod/my-svc", ecsservice.Scheme, "arn:aws:ecs:us-east-1:111:service/prod/my-svc"},
 		// A CodeBuild build ARN dispatches to codebuild.
 		{"codebuild arn", "arn:aws:codebuild:us-east-1:111:build/proj:abc-uuid", codebuild.Scheme, "arn:aws:codebuild:us-east-1:111:build/proj:abc-uuid"},
+		// A CloudFormation stack ARN dispatches to cfnstack, ref keeps the ARN
+		// (ListStackResources accepts it as StackName).
+		{"cloudformation stack arn", "arn:aws:cloudformation:us-east-1:111:stack/my-stack/abc-uuid", cfnstack.Scheme, "arn:aws:cloudformation:us-east-1:111:stack/my-stack/abc-uuid"},
+		{"cfn-stack shorthand", "cfn-stack:my-stack", cfnstack.Scheme, "my-stack"},
 		// Explicit scheme shorthand still works.
 		{"explicit scheme", "batch-job:abc-123", batch.Scheme, "abc-123"},
 		{"ecs cluster/id shorthand", "ecs-task:prod/abc", ecs.Scheme, "prod/abc"},

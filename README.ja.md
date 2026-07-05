@@ -52,7 +52,7 @@ resolog ls log-group /aws/lambda/
 
 生 ARN はサービス名で振り分けられるので、そのまま貼れます。
 
-スキームは `log-group`、`sfn-execution`、`batch-job`、`lambda`、`ecs-task`(コンテナごとに1ストリーム)の5つです。
+スキームは `log-group`、`sfn-execution`、`sfn-state-machine`(最新の実行を tail)、`batch-job`、`batch-queue`(キューのアクティブなジョブ全部)、`lambda`、`ecs-task`(コンテナごとに1ストリーム)、`ecs-service`(サービスのタスク全部)、`codebuild`(ビルド ID/ARN かプロジェクト名)、`cfn-stack`(CloudFormation スタックがログするもの全部)です。
 
 | フラグ | 説明 |
 | --- | --- |
