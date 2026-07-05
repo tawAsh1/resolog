@@ -17,6 +17,13 @@ resolog はその手前の問い、「このリソースは結局どのログを
 ## インストール
 
 ```sh
+brew tap tawAsh1/tap
+brew install --cask resolog
+```
+
+Go でも入ります。
+
+```sh
 go install github.com/tawAsh1/resolog/cmd/resolog@latest
 ```
 

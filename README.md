@@ -17,6 +17,13 @@ plus every Lambda, Batch, and ECS task that execution ran, all together.
 ## Install
 
 ```sh
+brew tap tawAsh1/tap
+brew install --cask resolog
+```
+
+Or with Go:
+
+```sh
 go install github.com/tawAsh1/resolog/cmd/resolog@latest
 ```
 

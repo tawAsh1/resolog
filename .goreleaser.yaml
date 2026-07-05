@@ -26,3 +26,24 @@ changelog:
     exclude:
       - "^docs"
       - "^chore"
+
+# The cask is generated into dist/ only (skip_upload) and committed to
+# tawAsh1/homebrew-tap by hand after each release. Deliberate supply-chain
+# choice: automating the push would require a cross-repository write token in
+# this repo's CI, which is a bigger attack surface than a two-minute manual
+# step at this release cadence.
+homebrew_casks:
+  - repository:
+      owner: tawAsh1
+      name: homebrew-tap
+    skip_upload: true
+    homepage: https://github.com/tawAsh1/resolog
+    description: Resource-aware CloudWatch log tailer
+    # Binaries are provenance-attested but not Apple-signed/notarized, so the
+    # cask clears the quarantine attribute Gatekeeper would otherwise trip on.
+    hooks:
+      post:
+        install: |
+          if system_command("/usr/bin/xattr", args: ["-h"]).exit_status == 0
+            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/resolog"]
+          end
