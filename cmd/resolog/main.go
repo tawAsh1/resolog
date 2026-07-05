@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -91,6 +92,8 @@ func runTail(argv []string) error {
 	sortMax := fs.Int("sort-max", 1_000_000, "max events --sort buffers before erroring (0 = unlimited)")
 	filterPattern := fs.String("filter", "", "CloudWatch Logs filter pattern, applied server-side (both backends)")
 	grep := fs.String("grep", "", "client-side regexp; only events whose message matches are shown")
+	output := fs.String("output", "text", "output format: text|json. json writes one object per line ({\"time\",\"group\",\"stream\",\"label\",\"message\"}); -t and --no-color are ignored")
+	fields := fs.String("fields", "", "comma-separated JSON fields (dot paths like log.level) to show instead of the full message (text output only)")
 	fs.Usage = usage(fs)
 	if err := fs.Parse(argv); err != nil {
 		return err
@@ -121,6 +124,21 @@ func runTail(argv []string) error {
 		}
 	}
 
+	if *output != "text" && *output != "json" {
+		return fmt.Errorf("unknown --output %q (want text or json)", *output)
+	}
+	var fieldMap func(resolog.Event) resolog.Event
+	if *fields != "" {
+		if *output == "json" {
+			return errors.New("--fields applies to text output only; --output json already emits the full message (pick fields downstream with jq)")
+		}
+		paths, err := parseFieldPaths(*fields)
+		if err != nil {
+			return fmt.Errorf("--fields: %w", err)
+		}
+		fieldMap = fieldMapper(paths)
+	}
+
 	cfg := loadConfig(ctx)
 	resolvers := buildResolvers(cfg)
 
@@ -140,20 +158,33 @@ func runTail(argv []string) error {
 		return err
 	}
 
-	renderer := resolog.NewRenderer(os.Stdout, !*noColor, *showTime)
-	renderer.MaxGutter = gutterCap()
-
-	var sink resolog.Sink = renderer
+	// Sink chain, assembled inside-out. Events flow into the outermost wrapper
+	// first, so the effective order is: --fields mapping, then --grep, then
+	// --sort buffering, then the renderer (or JSONSink). --fields precedes
+	// --grep so grep matches what the user sees (the extracted fields, not the
+	// raw JSON blob); --grep precedes --sort so dropped events never take up
+	// space in the sort buffer.
+	var sink resolog.Sink
+	if *output == "json" {
+		// JSON mode has no gutter or colors, so -t/--no-color are ignored (the
+		// timestamp is always in the "time" field).
+		sink = resolog.JSONSink{W: os.Stdout}
+	} else {
+		renderer := resolog.NewRenderer(os.Stdout, !*noColor, *showTime)
+		renderer.MaxGutter = gutterCap()
+		sink = renderer
+	}
 	if *sortByTime {
 		if *backendName != "poll" || *follow {
 			return errors.New("--sort requires --backend poll without -f (it buffers a finished resource, then prints in time order)")
 		}
-		sink = resolog.SortingSink{Inner: renderer, Limit: *sortMax}
+		sink = resolog.SortingSink{Inner: sink, Limit: *sortMax}
 	}
-	// --grep must sit outside --sort: it decides what enters the sort buffer in
-	// the first place, so dropped events never take up space in it.
 	if grepRe != nil {
 		sink = resolog.FilterSink{Inner: sink, Keep: func(ev resolog.Event) bool { return grepRe.MatchString(ev.Message) }}
+	}
+	if fieldMap != nil {
+		sink = resolog.MapSink{Inner: sink, Map: fieldMap}
 	}
 
 	onError := func(s resolog.Source, err error) {
@@ -201,6 +232,94 @@ func parseTimeRef(s string, now time.Time) (time.Time, error) {
 		}
 	}
 	return time.Time{}, fmt.Errorf("invalid time %q: expected %s", s, timeRefForms)
+}
+
+// parseFieldPaths splits a --fields spec ("level,log.msg") into dot paths.
+func parseFieldPaths(spec string) ([][]string, error) {
+	var paths [][]string
+	for _, f := range strings.Split(spec, ",") {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		paths = append(paths, strings.Split(f, "."))
+	}
+	if len(paths) == 0 {
+		return nil, errors.New("no field names given")
+	}
+	return paths, nil
+}
+
+// fieldMapper returns a MapSink Map that replaces a JSON-object message with
+// the requested fields, joined by single spaces in the order given. Non-JSON
+// messages, and messages where no requested field resolves, pass through
+// unchanged: --fields narrows how structured lines are shown, but off-schema
+// and plain-text lines must stay visible — silently blanking or hiding them
+// would make the output lie about what happened.
+func fieldMapper(paths [][]string) func(resolog.Event) resolog.Event {
+	return func(ev resolog.Event) resolog.Event {
+		if s, ok := extractFields(ev.Message, paths); ok {
+			ev.Message = s
+		}
+		return ev
+	}
+}
+
+// extractFields renders the selected fields of a JSON-object message. ok is
+// false when msg is not a JSON object or none of the fields resolve — the
+// caller keeps the original message then. A field that is missing (or
+// explicitly null, which carries no more information) contributes nothing to
+// the output rather than a literal "null".
+func extractFields(msg string, paths [][]string) (out string, ok bool) {
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(msg), &obj); err != nil {
+		return "", false
+	}
+	var parts []string
+	resolved := false
+	for _, path := range paths {
+		v, found := lookupPath(obj, path)
+		if !found || v == nil {
+			continue
+		}
+		resolved = true
+		parts = append(parts, formatFieldValue(v))
+	}
+	if !resolved {
+		return "", false
+	}
+	return strings.Join(parts, " "), true
+}
+
+// lookupPath walks a dot path ("log", "level") through nested JSON objects.
+func lookupPath(obj map[string]any, path []string) (any, bool) {
+	var cur any = obj
+	for _, key := range path {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		cur, ok = m[key]
+		if !ok {
+			return nil, false
+		}
+	}
+	return cur, true
+}
+
+// formatFieldValue renders a decoded JSON value as a bare string: strings
+// unquoted (that is the point of extraction), everything else re-encoded as
+// compact JSON (numbers, bools, nested objects/arrays).
+func formatFieldValue(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		// Unreachable for values decoded from JSON; fall back rather than drop.
+		return fmt.Sprint(v)
+	}
+	return string(b)
 }
 
 // gutterCap returns the max width for the label gutter, based on the terminal.

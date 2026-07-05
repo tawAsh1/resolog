@@ -37,6 +37,8 @@ resolog log-group:/aws/lambda/my-fn                 # リアルタイムに tail
 resolog --backend poll -f log-group:/my/group       # 履歴を出してから追従
 resolog --backend poll --since 1h --sort -t sfn-execution:<実行ARN>   # 完了した実行を時刻順で
 resolog --backend poll --since "2026-07-05 09:00" --until "2026-07-05 10:00" --filter '?ERROR ?WARN' log-group:/my/group   # 窓を絞ってサーバー側でフィルタ
+resolog --output json log-group:/my/group | jq .message               # 機械可読。1行1 JSON オブジェクト
+resolog --fields level,msg log-group:/my/group                        # 構造化ログからこのフィールドだけ表示
 
 resolog arn:aws:ecs:us-east-1:123:task/prod/abc123  # 生 ARN をそのまま貼れる(スキーム不要)
 
@@ -60,6 +62,8 @@ resolog ls log-group /aws/lambda/
 | `--until` | この時刻以前のイベントだけ取得する。`--since` と組み合わせて窓にする。書式は `--since` と同じ |
 | `--filter` | CloudWatch Logs のフィルタパターン。サーバー側で適用される(両バックエンド共通) |
 | `--grep` | クライアント側の正規表現。メッセージがマッチしたイベントだけ表示する |
+| `--output text\|json` | `json` は 1 行につき 1 つの JSON オブジェクト(`{"time","group","stream","label","message"}`)を出力する。`-t` と `--no-color` は無視される |
+| `--fields` | JSON メッセージから表示するフィールドをカンマ区切りで指定する(`log.level` のようなドット区切りで入れ子も可)。text 出力専用。JSON でない行はそのまま表示される |
 | `--sort` | poll 専用。全ストリームをまたいで時刻順にバッファして出力する(下記「並び順」参照) |
 | `-t` | タイムスタンプを表示する |
 | `--no-color` | 色つき出力を無効化する |
@@ -67,6 +71,8 @@ resolog ls log-group /aws/lambda/
 `--filter` と `--grep` は組み合わせられます。
 
 `--filter` は CloudWatch から届く時点で絞り込み、`--grep` はさらに表示する時点で絞り込みます。
+
+`--fields` と `--grep` を併用すると、`--grep` は抽出後の表示内容にマッチします。
 
 ## 並び順
 

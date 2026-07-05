@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -118,5 +120,127 @@ func TestParseTimeRefRejectsGarbage(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "not-a-time") {
 		t.Errorf("error %q should mention the bad input", err)
+	}
+}
+
+func TestParseFieldPaths(t *testing.T) {
+	paths, err := parseFieldPaths("level, log.msg ,count")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][]string{{"level"}, {"log", "msg"}, {"count"}}
+	if len(paths) != len(want) {
+		t.Fatalf("got %d paths, want %d", len(paths), len(want))
+	}
+	for i := range want {
+		if strings.Join(paths[i], "/") != strings.Join(want[i], "/") {
+			t.Errorf("path[%d] = %v, want %v", i, paths[i], want[i])
+		}
+	}
+	if _, err := parseFieldPaths(" , "); err == nil {
+		t.Error("an all-empty spec should error")
+	}
+}
+
+// TestExtractFields covers extraction, formatting of each JSON value kind, and
+// the pass-through cases that keep off-schema lines visible.
+func TestExtractFields(t *testing.T) {
+	mustPaths := func(spec string) [][]string {
+		t.Helper()
+		p, err := parseFieldPaths(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	cases := []struct {
+		name   string
+		fields string
+		msg    string
+		want   string
+		ok     bool
+	}{
+		{"strings unquoted", "level,msg", `{"level":"error","msg":"boom"}`, "error boom", true},
+		{"order follows the spec, not the JSON", "msg,level", `{"level":"error","msg":"boom"}`, "boom error", true},
+		{"dot path", "log.level", `{"log":{"level":"warn"}}`, "warn", true},
+		{"number", "count", `{"count":42}`, "42", true},
+		{"float", "ratio", `{"ratio":0.5}`, "0.5", true},
+		{"bool", "ok", `{"ok":true}`, "true", true},
+		{"nested object as compact JSON", "ctx", `{"ctx":{"a":1,"b":"x"}}`, `{"a":1,"b":"x"}`, true},
+		{"array as compact JSON", "tags", `{"tags":["a","b"]}`, `["a","b"]`, true},
+		{"missing field skipped, not printed as null", "level,missing,msg", `{"level":"info","msg":"hi"}`, "info hi", true},
+		{"explicit null skipped like missing", "level,gone", `{"level":"info","gone":null}`, "info", true},
+		{"path through a non-object fails that field", "msg.deep", `{"msg":"flat"}`, "", false},
+		{"no field resolves: keep original", "nope", `{"level":"info"}`, "", false},
+		{"non-JSON message: keep original", "level", "plain text line", "", false},
+		{"JSON array (not object): keep original", "level", `["not","an","object"]`, "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, ok := extractFields(c.msg, mustPaths(c.fields))
+			if ok != c.ok || got != c.want {
+				t.Errorf("extractFields(%q, %q) = (%q, %v), want (%q, %v)", c.msg, c.fields, got, ok, c.want, c.ok)
+			}
+		})
+	}
+}
+
+// fieldMapper must keep the event with its original message when nothing
+// resolves — --fields must not hide off-schema lines.
+func TestFieldMapperKeepsUnmappableMessages(t *testing.T) {
+	paths, err := parseFieldPaths("level")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := fieldMapper(paths)
+
+	ev := m(resolog.Event{Message: "not json"})
+	if ev.Message != "not json" {
+		t.Errorf("non-JSON message rewritten to %q, want unchanged", ev.Message)
+	}
+	ev = m(resolog.Event{Message: `{"level":"error"}`})
+	if ev.Message != "error" {
+		t.Errorf("mapped message = %q, want %q", ev.Message, "error")
+	}
+}
+
+// eventCollector gathers events for chain tests.
+type eventCollector struct{ events []resolog.Event }
+
+func (s *eventCollector) Consume(ctx context.Context, events <-chan resolog.Event) error {
+	for ev := range events {
+		s.events = append(s.events, ev)
+	}
+	return nil
+}
+
+// TestFieldsThenGrepChainOrder checks the CLI's chain order: the --fields
+// mapping runs before --grep, so grep matches the extracted view (what the
+// user sees), not the raw JSON blob.
+func TestFieldsThenGrepChainOrder(t *testing.T) {
+	paths, err := parseFieldPaths("level,msg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grepRe := regexp.MustCompile(`^error `) // matches only the extracted form
+
+	collector := &eventCollector{}
+	var sink resolog.Sink = collector
+	sink = resolog.FilterSink{Inner: sink, Keep: func(ev resolog.Event) bool { return grepRe.MatchString(ev.Message) }}
+	sink = resolog.MapSink{Inner: sink, Map: fieldMapper(paths)}
+
+	// If grep ran on the raw messages instead, every JSON line would start with
+	// "{" and be dropped — kept "error boom" proves the mapping ran first.
+	in := make(chan resolog.Event, 3)
+	in <- resolog.Event{Message: `{"level":"error","msg":"boom"}`} // extracted "error boom": kept
+	in <- resolog.Event{Message: `{"level":"info","msg":"fine"}`}  // extracted "info fine": dropped
+	in <- resolog.Event{Message: "plain text line"}                // passthrough, no leading "error ": dropped
+	close(in)
+
+	if err := sink.Consume(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	if len(collector.events) != 1 || collector.events[0].Message != "error boom" {
+		t.Errorf("got %+v, want just the extracted %q", collector.events, "error boom")
 	}
 }
