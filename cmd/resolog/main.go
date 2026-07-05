@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"regexp"
 	"runtime/debug"
 	"strings"
 	"syscall"
@@ -84,6 +85,7 @@ func runTail(argv []string) error {
 	sortByTime := fs.Bool("sort", false, "buffer and print in time order across streams (needs --backend poll, no -f)")
 	sortMax := fs.Int("sort-max", 1_000_000, "max events --sort buffers before erroring (0 = unlimited)")
 	filterPattern := fs.String("filter", "", "CloudWatch Logs filter pattern, applied server-side (both backends)")
+	grep := fs.String("grep", "", "client-side regexp; only events whose message matches are shown")
 	fs.Usage = usage(fs)
 	if err := fs.Parse(argv); err != nil {
 		return err
@@ -104,6 +106,14 @@ func runTail(argv []string) error {
 	untilTime, err := parseTimeRef(*until, now)
 	if err != nil {
 		return fmt.Errorf("--until: %w", err)
+	}
+
+	var grepRe *regexp.Regexp
+	if *grep != "" {
+		grepRe, err = regexp.Compile(*grep)
+		if err != nil {
+			return fmt.Errorf("--grep: %w", err)
+		}
 	}
 
 	cfg := loadConfig(ctx)
@@ -134,6 +144,11 @@ func runTail(argv []string) error {
 			return errors.New("--sort requires --backend poll without -f (it buffers a finished resource, then prints in time order)")
 		}
 		sink = resolog.SortingSink{Inner: renderer, Limit: *sortMax}
+	}
+	// --grep must sit outside --sort: it decides what enters the sort buffer in
+	// the first place, so dropped events never take up space in it.
+	if grepRe != nil {
+		sink = resolog.FilterSink{Inner: sink, Keep: func(ev resolog.Event) bool { return grepRe.MatchString(ev.Message) }}
 	}
 
 	onError := func(s resolog.Source, err error) {
