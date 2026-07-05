@@ -64,9 +64,18 @@ type Backend struct {
 	account       string
 	filterPattern string
 
+	// notify, if set, receives one-line, human-facing notices (session drop,
+	// reopen) — see WithNotify. Never written to stdout: that's the log stream.
+	notify func(string)
+
 	// window is the coalescing window; coalesceWindow in production, shortened
 	// by tests.
 	window time.Duration
+
+	// reopenDelay computes the backoff before a reopen attempt; nextDelay in
+	// production, shortened by tests so the retry loop doesn't need real
+	// seconds to exercise.
+	reopenDelay func(attempt int) time.Duration
 
 	mu      sync.Mutex
 	pending []*subscriber
@@ -85,12 +94,30 @@ func WithFilterPattern(p string) Option {
 	return func(b *Backend) { b.filterPattern = p }
 }
 
+// WithNotify registers f to receive one-line, human-facing notices about
+// session lifecycle events this backend can't otherwise surface: a session
+// dying unexpectedly and a successful reopen (see relay). Without it (the
+// default) these events are silent — the backend has no error/notice channel
+// today, and stdout is the log stream itself, so a caller that wants
+// visibility must opt in and route f somewhere other than stdout (the CLI
+// wires it to stderr).
+func WithNotify(f func(msg string)) Option {
+	return func(b *Backend) { b.notify = f }
+}
+
+// notifyf calls b.notify if one is registered; a no-op otherwise.
+func (b *Backend) notifyf(msg string) {
+	if b.notify != nil {
+		b.notify(msg)
+	}
+}
+
 // New builds a live Backend from a CloudWatch Logs client. region and account
 // (the AWS region and account id that own the log groups) are required: a Source
 // names its log group, but StartLiveTail identifies log groups by ARN, so the
 // backend rebuilds the ARN from these.
 func New(api API, region, account string, opts ...Option) *Backend {
-	b := &Backend{api: api, region: region, account: account, window: coalesceWindow}
+	b := &Backend{api: api, region: region, account: account, window: coalesceWindow, reopenDelay: nextDelay}
 	for _, fn := range opts {
 		fn(b)
 	}
@@ -187,7 +214,7 @@ func (b *Backend) openSession(ctx context.Context, plan sessionPlan) {
 			for _, s := range plan.subs {
 				close(s.ready)
 			}
-			go b.relay(ctx, out, plan.subs)
+			go b.relay(ctx, in, out, plan.subs)
 			return
 		}
 	}
@@ -232,7 +259,11 @@ func wrapSessionErr(err error) error {
 }
 
 // relay pumps one session's event stream into its subscribers until ctx is
-// cancelled or the stream ends, then closes every subscriber's channel.
+// cancelled, then closes every subscriber's channel. It is the outer loop
+// around pumpSession: each call to pumpSession serves one StartLiveTail
+// session end-to-end, and relay reopens a new session (same in, the request
+// that opened the one that just ended) whenever a session ends on its own
+// rather than via ctx cancellation.
 //
 // Sessions live until ctx cancellation: Tail cancels the shared context when a
 // run ends, which is when live sessions stop mattering. A session whose
@@ -241,15 +272,62 @@ func wrapSessionErr(err error) error {
 // that only costs anything when a caller cancels sources one by one, which
 // Tail doesn't.
 //
-// If the event stream dies early (network, session evicted server-side), the
-// subscribers' channels close and their sources simply end; reopening the
-// session and resubscribing is future work. Ending visibly beats wedging.
-func (b *Backend) relay(ctx context.Context, out *cwl.StartLiveTailOutput, subs []*subscriber) {
+// A session can end on its own two ways: the network drops (or the service
+// evicts it) early, or StartLiveTail's own hard cap — sessions are capped at
+// roughly three hours server-side — closes it right on schedule. Either way
+// looks the same here (stream.Events() closing without ctx being done), and
+// either way relay treats it as reopenable: it retries StartLiveTail with the
+// same input, backing off between attempts (see nextDelay), until either a
+// new session opens or ctx is cancelled. Events emitted between the old
+// session dying and the new one opening are lost — Live Tail is a best-effort
+// real-time stream, not a durable log, so there is nothing to replay from.
+func (b *Backend) relay(ctx context.Context, in *cwl.StartLiveTailInput, out *cwl.StartLiveTailOutput, subs []*subscriber) {
 	defer func() {
 		for _, s := range subs {
 			close(s.ch)
 		}
 	}()
+
+	for {
+		pumpSession(ctx, out, subs)
+		if ctxErr := ctx.Err(); !shouldReopen(ctxErr) {
+			return
+		}
+		b.notifyf("live tail session ended; reconnecting... (events during the gap are not replayed)")
+		var err error
+		out, err = b.reopen(ctx, in)
+		if err != nil {
+			// Only ctx cancellation gives up on reopening (see reopen); any
+			// other outcome means ctx died mid-retry, so relaying is over.
+			return
+		}
+		b.notifyf("reconnected")
+	}
+}
+
+// reopen retries StartLiveTail with in, backing off between attempts, until a
+// session opens or ctx is cancelled. It retries every failure — including the
+// session-limit error, since another session (this backend's or another
+// tool's) may free a slot — the backoff cap is what keeps that from
+// tightening into a hot loop. All waiting selects on ctx.Done so a cancelled
+// run exits promptly with no leaked timer.
+func (b *Backend) reopen(ctx context.Context, in *cwl.StartLiveTailInput) (*cwl.StartLiveTailOutput, error) {
+	for attempt := 1; ; attempt++ {
+		out, err := b.api.StartLiveTail(ctx, in)
+		if err == nil {
+			return out, nil
+		}
+		if waitErr := waitForRetry(ctx, b.reopenDelay(attempt)); waitErr != nil {
+			return nil, waitErr
+		}
+	}
+}
+
+// pumpSession relays one session's events to subs until ctx is cancelled or
+// the stream ends on its own (network drop, server-side eviction, or the
+// session's hard cap being reached). It does not decide whether to reopen —
+// that is relay's job — so it never closes a subscriber channel itself.
+func pumpSession(ctx context.Context, out *cwl.StartLiveTailOutput, subs []*subscriber) {
 	stream := out.GetStream()
 	defer stream.Close()
 
