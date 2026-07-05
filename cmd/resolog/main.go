@@ -624,7 +624,9 @@ func buildBackend(ctx context.Context, name string, cfg *aws.Config, opts poll.O
 		// opts.FilterPattern doubles as the live backend's filter: both backends
 		// take the same --filter flag, so the poll Options struct carries it
 		// through even though only poll.New consumes Options directly.
-		var livetailOpts []livetail.Option
+		livetailOpts := []livetail.Option{
+			livetail.WithNotify(func(m string) { fmt.Fprintln(os.Stderr, "resolog:", m) }),
+		}
 		if opts.FilterPattern != "" {
 			livetailOpts = append(livetailOpts, livetail.WithFilterPattern(opts.FilterPattern))
 		}

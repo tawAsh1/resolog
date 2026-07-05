@@ -51,11 +51,13 @@ func (f *fakeAPI) lastIn() *cwl.StartLiveTailInput {
 	return calls[len(calls)-1]
 }
 
-// newTestBackend builds a Backend with a coalescing window short enough for
-// tests; New's default stays coalesceWindow (asserted separately).
+// newTestBackend builds a Backend with a coalescing window and a reopen
+// backoff short enough for tests; New's defaults stay coalesceWindow and
+// nextDelay (asserted separately).
 func newTestBackend(api API, opts ...Option) *Backend {
 	b := New(api, "us-east-1", "111", opts...)
 	b.window = 5 * time.Millisecond
+	b.reopenDelay = func(int) time.Duration { return time.Millisecond }
 	return b
 }
 
@@ -384,4 +386,125 @@ func TestConvertKeepsLabelForSingleStreamSource(t *testing.T) {
 	if got.Source.Label != "λ fn" || got.Source.Key != "k" {
 		t.Errorf("single-stream source should be untouched, got label=%q key=%q", got.Source.Label, got.Source.Key)
 	}
+}
+
+// reopen is the retry loop relay hands a dead session's StartLiveTailInput
+// to; the SDK event stream can't be faked (see the package doc comment and
+// fakeAPI's comment), so these tests exercise reopen up to the API-call
+// boundary: does it resend the same input, does it keep retrying through
+// failures (including the session-limit error), and does it stop promptly on
+// ctx cancellation. A full success-path reopen (a session that dies and comes
+// back with pumpSession relaying again) is not tested for the same reason
+// TestStream* never gets a live event stream: fakeAPI cannot return a
+// StartLiveTailOutput with a working event stream, only an error.
+
+// reopen must call StartLiveTail again with the exact input the dead session
+// was opened with — the whole point of reopening is the SAME session plan.
+func TestReopenRetriesWithSameInput(t *testing.T) {
+	api := &fakeAPI{err: errors.New("still down")}
+	b := New(api, "us-east-1", "111")
+	b.reopenDelay = func(int) time.Duration { return time.Millisecond }
+
+	in := &cwl.StartLiveTailInput{LogGroupIdentifiers: []string{"arn:aws:logs:us-east-1:111:log-group:g"}}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	_, err := b.reopen(ctx, in)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("reopen err = %v, want context.DeadlineExceeded", err)
+	}
+
+	calls := api.calls()
+	if len(calls) < 2 {
+		t.Fatalf("got %d StartLiveTail calls, want at least 2 (retried)", len(calls))
+	}
+	for i, got := range calls {
+		if len(got.LogGroupIdentifiers) != 1 || got.LogGroupIdentifiers[0] != in.LogGroupIdentifiers[0] {
+			t.Errorf("call %d: LogGroupIdentifiers = %v, want %v (same session input every retry)", i, got.LogGroupIdentifiers, in.LogGroupIdentifiers)
+		}
+	}
+}
+
+// A session-limit error must not stop retries — slots can free up — nor
+// tighten the loop into busy-retrying; it is just another failure the backoff
+// governs.
+func TestReopenKeepsRetryingThroughSessionLimitError(t *testing.T) {
+	limitErr := &cwltypes.LimitExceededException{Message: aws.String("cap")}
+	api := &fakeAPI{err: limitErr}
+	b := New(api, "us-east-1", "111")
+	b.reopenDelay = func(int) time.Duration { return time.Millisecond }
+
+	in := &cwl.StartLiveTailInput{LogGroupIdentifiers: []string{"arn:aws:logs:us-east-1:111:log-group:g"}}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	_, err := b.reopen(ctx, in)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("reopen err = %v, want context.DeadlineExceeded", err)
+	}
+	if got := len(api.calls()); got < 2 {
+		t.Errorf("got %d StartLiveTail calls through a session-limit error, want at least 2", got)
+	}
+}
+
+// reopen must return promptly (not wait out the full backoff) once ctx is
+// cancelled mid-retry, and must not busy-loop: with a long per-attempt delay,
+// only one or two calls should happen before cancellation lands.
+func TestReopenStopsPromptlyOnCancel(t *testing.T) {
+	api := &fakeAPI{err: errors.New("down")}
+	b := New(api, "us-east-1", "111")
+	b.reopenDelay = func(int) time.Duration { return 5 * time.Second } // long enough that only cancel ends the wait
+
+	in := &cwl.StartLiveTailInput{LogGroupIdentifiers: []string{"arn:aws:logs:us-east-1:111:log-group:g"}}
+	ctx, cancel := context.WithCancel(context.Background())
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.reopen(ctx, in)
+		done <- err
+	}()
+	time.Sleep(10 * time.Millisecond) // let the first attempt fail and enter the backoff wait
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("reopen err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("reopen did not return promptly after ctx cancellation")
+	}
+	if got := len(api.calls()); got != 1 {
+		t.Errorf("got %d StartLiveTail calls before cancellation, want 1 (no busy-retry)", got)
+	}
+}
+
+// WithNotify's callback must be reachable and independent per Backend (no
+// shared state); this only verifies wiring, since the full drop/reopen
+// notify sequence lives in relay, which needs a real event stream to drive
+// (see the package doc comment).
+func TestWithNotifyWiring(t *testing.T) {
+	var got []string
+	var mu sync.Mutex
+	notify := func(msg string) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, msg)
+	}
+	b := New(&fakeAPI{}, "us-east-1", "111", WithNotify(notify))
+	b.notifyf("hello")
+	b.notifyf("world")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 || got[0] != "hello" || got[1] != "world" {
+		t.Errorf("notify calls = %v, want [hello world]", got)
+	}
+}
+
+// Without WithNotify, notifyf must be a silent no-op (never panic on a nil
+// callback).
+func TestNotifyfNoopWithoutWithNotify(t *testing.T) {
+	b := New(&fakeAPI{}, "us-east-1", "111")
+	b.notifyf("should not panic")
 }
