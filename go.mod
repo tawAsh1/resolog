@@ -11,7 +11,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/codebuild v1.70.1
 	github.com/aws/aws-sdk-go-v2/service/ecs v1.85.0
 	github.com/aws/aws-sdk-go-v2/service/lambda v1.93.0
-	github.com/aws/aws-sdk-go-v2/service/sfn v1.43.0
+	github.com/aws/aws-sdk-go-v2/service/sfn v1.43.2
 	github.com/aws/aws-sdk-go-v2/service/sts v1.43.3
 	golang.org/x/term v0.44.0
 )
